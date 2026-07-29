@@ -106,4 +106,44 @@ impl<E: Evaluator + ?Sized> Backend<E> {
             .ok_or_else(|| miette!("bash build produced no outputs"))?;
         Ok(first.0.join("bin").join("bash"))
     }
+
+    /// Return the path to a package's executable, using a cached GC-root
+    /// symlink when available.
+    ///
+    /// `package` is the attribute path to build (e.g. `"pkgs.bubblewrap"`),
+    /// `name` is the executable name within `bin/` (e.g. `"bwrap"`).
+    /// `gc_root` is the base name for the GC root symlink.
+    pub async fn get_executable(
+        &self,
+        package: &str,
+        name: &str,
+        gc_root: &Path,
+        refresh: bool,
+    ) -> Result<PathBuf> {
+        let cached_symlink = gc_root.with_file_name(format!(
+            "{}-{}",
+            gc_root.file_name().unwrap_or_default().to_string_lossy(),
+            name
+        ));
+        if !refresh
+            && cached_symlink.exists()
+            && let Ok(target) = std::fs::read_link(&cached_symlink)
+            && target.exists()
+        {
+            return Ok(target.join("bin").join(name));
+        }
+
+        let opts = BuildOptions {
+            gc_root: Some(gc_root.to_path_buf()),
+        };
+        let outs = self
+            .build_devenv(&[package], opts)
+            .await
+            .wrap_err_with(|| format!("Failed to build {package}"))?;
+        let first = outs
+            .into_iter()
+            .next()
+            .ok_or_else(|| miette!("{package} build produced no outputs"))?;
+        Ok(first.0.join("bin").join(name))
+    }
 }

@@ -25,6 +25,7 @@ pub use backend::Backend;
 pub use bootstrap_args::BootstrapArgs;
 pub use cachix::{CachixCacheInfo, CachixManager, CachixPaths};
 pub use config::Config;
+pub use config::{BindMountMode, SandboxBindMount, SandboxConfig, SandboxNetwork};
 pub use eval_op::{EvalOp, OpObserver};
 pub use evaluator::{
     BuildOptions, DevEnvOutput, Evaluator, NixMetadata, PackageSearchResult, SearchResults,

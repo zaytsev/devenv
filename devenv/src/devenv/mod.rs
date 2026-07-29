@@ -12,7 +12,7 @@ use devenv_core::{
     Backend, BuildOptions, Evaluator, VerbosityLevel,
     bootstrap_args::BootstrapArgs,
     cachix::{CACHIX_AUTH_TOKEN_ENV, CachixManager, CachixPaths},
-    config::{CachixAuthToken, Input, NixBackendType, NixpkgsConfig},
+    config::{BindMountMode, CachixAuthToken, Input, NixBackendType, NixpkgsConfig, SandboxConfig},
     nix_args::{CliOptionsConfig, NixArgs, SecretspecData, parse_cli_options},
     nix_config::NixConfig,
     paths::DevenvPaths,
@@ -106,6 +106,7 @@ pub struct DevenvOptions {
     /// where the user invoked devenv rather than the (chdir'd) root. `None`
     /// inherits the process working directory.
     pub shell_cwd: Option<PathBuf>,
+    pub sandbox: Option<SandboxConfig>,
     pub shutdown: Arc<tokio_shutdown::Shutdown>,
     pub is_testing: bool,
     /// Whether a `devenv.nix` project file is required. Commands that operate
@@ -132,6 +133,7 @@ impl DevenvOptions {
             devenv_dotfile: None,
             devenv_state: None,
             shell_cwd: None,
+            sandbox: None,
             shutdown,
             is_testing: false,
             require_project_file: true,
@@ -330,6 +332,8 @@ pub struct Devenv {
     devenv_state: Option<PathBuf>,
     // Where to run the interactive shell / `-- cmd`. See `DevenvOptions::shell_cwd`.
     shell_cwd: Option<PathBuf>,
+    /// Sandbox configuration for running the shell in a bubblewrap-based sandbox.
+    sandbox: Option<SandboxConfig>,
     devenv_dot_gc: PathBuf,
     devenv_home_gc: PathBuf,
     devenv_tmp: PathBuf,
@@ -682,6 +686,7 @@ impl Devenv {
             devenv_dotfile,
             devenv_state: options.devenv_state,
             shell_cwd: options.shell_cwd,
+            sandbox: options.sandbox,
             devenv_dot_gc,
             devenv_home_gc,
             devenv_tmp,
@@ -1406,6 +1411,21 @@ impl Devenv {
         cmd: &Option<String>,
         args: &[String],
     ) -> Result<process::Command> {
+        self.prepare_shell_with_sandbox_binds(cmd, args, &[]).await
+    }
+
+    /// Like [`Self::prepare_shell`], but binds extra host paths into the sandbox.
+    ///
+    /// Each entry is bind-mounted read-write at the same path inside the
+    /// bubblewrap sandbox. This is needed for files the caller creates under
+    /// `$TMPDIR` (e.g. the environment-capture script): the sandbox mounts a
+    /// private tmpfs over `/tmp`, so those files would otherwise be invisible.
+    async fn prepare_shell_with_sandbox_binds(
+        &self,
+        cmd: &Option<String>,
+        args: &[String],
+        sandbox_binds: &[(PathBuf, PathBuf)],
+    ) -> Result<process::Command> {
         // Reuse a DevEnv evaluated by `up()` phase 1 or an earlier
         // `prepare_shell` so we don't re-run "Configuring shell".
         let cached = self
@@ -1535,6 +1555,15 @@ impl Devenv {
 
         // Inject OTEL trace context so instrumented subprocesses join the trace.
         shell_cmd.envs(devenv_activity::trace_propagation_env());
+
+        // If sandbox is enabled, wrap the shell command with bubblewrap
+        if let Some(ref sandbox_config) = self.sandbox {
+            if sandbox_config.enable {
+                shell_cmd = self
+                    .build_sandbox_wrapper(sandbox_config, shell_cmd, sandbox_binds)
+                    .await?;
+            }
+        }
 
         Ok(shell_cmd)
     }
@@ -1886,6 +1915,253 @@ impl Devenv {
         Ok(path.to_string_lossy().into_owned())
     }
 
+    /// Get the path to an executable from a Nix package, rebuilding if needed.
+    async fn get_or_rebuild_executable(&self, package: &str, name: &str) -> Result<PathBuf> {
+        let gc_root = self.devenv_dotfile.join(name);
+        match self
+            .backend
+            .get_executable(package, name, &gc_root, false)
+            .await
+        {
+            Ok(path) => Ok(path),
+            Err(e) => {
+                trace!("Failed to get {}: {}. Rebuilding.", package, e);
+                self.backend
+                    .get_executable(package, name, &gc_root, true)
+                    .await
+            }
+        }
+    }
+
+    /// Create a directory, silently succeeding if it already exists.
+    fn ensure_dir(path: &Path) -> Result<()> {
+        match std::fs::create_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // If the path exists and is a directory, we're done.
+                // If it's not a directory, surface the error.
+                if path.is_dir() {
+                    Ok(())
+                } else {
+                    Err(e).into_diagnostic()
+                }
+            }
+            Err(e) => Err(e).into_diagnostic(),
+        }
+    }
+
+    /// Wrap a shell command with bubblewrap for sandboxed execution.
+    async fn build_sandbox_wrapper(
+        &self,
+        sandbox_config: &SandboxConfig,
+        shell_cmd: process::Command,
+        extra_binds: &[(PathBuf, PathBuf)],
+    ) -> Result<process::Command> {
+        let bwrap = self
+            .get_or_rebuild_executable("pkgs.bubblewrap", "bwrap")
+            .await?;
+
+        // Extract the original command's program and args
+        let std_cmd = shell_cmd.as_std();
+        let original_program = std_cmd.get_program().to_string_lossy().to_string();
+        let original_args: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let original_cwd = std_cmd.get_current_dir().map(|p| p.to_path_buf());
+        let original_envs: Vec<(String, Option<String>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+
+        let mut bwrap_cmd = process::Command::new(&bwrap);
+        bwrap_cmd.arg("--new-session");
+        bwrap_cmd.arg("--die-with-parent");
+        bwrap_cmd.arg("--unshare-all");
+
+        // Network configuration
+        let net = sandbox_config.network.clone().unwrap_or_default();
+        if net.enable {
+            bwrap_cmd.arg("--share-net");
+            if net.host_resolv {
+                bwrap_cmd.args(&["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]);
+            }
+            if net.host_certs {
+                bwrap_cmd.args(&["--ro-bind-try", "/etc/ssl", "/etc/ssl"]);
+                bwrap_cmd.args(&["--ro-bind-try", "/etc/static/ssl", "/etc/static/ssl"]);
+            }
+        }
+
+        // Apply environment: when clean is enabled, use kept_env_vars() as
+        // the authoritative source. Otherwise propagate the original env vars.
+        let clean = &self.shell_settings.clean;
+        if clean.enabled {
+            bwrap_cmd.arg("--clearenv");
+            for (k, v) in clean.kept_env_vars() {
+                bwrap_cmd.arg("--setenv").arg(&k).arg(&v);
+            }
+        } else {
+            for (key, value) in &original_envs {
+                if let Some(val) = value {
+                    bwrap_cmd.arg("--setenv").arg(key).arg(val);
+                }
+            }
+        }
+
+        // Setup sandbox filesystem
+        let sandbox_root = self.devenv_dotfile.join("sandbox");
+        let overlays_dir = sandbox_root.join("overlay");
+        let state_dir = sandbox_root.join("state");
+
+        let mut late_bindings: Vec<String> = Vec::new();
+
+        for m in &sandbox_config.mounts {
+            let src_expanded = super::util::expand_path(&m.path);
+
+            let mount_point = m
+                .dest
+                .as_deref()
+                .map(super::util::expand_path)
+                .unwrap_or_else(|| src_expanded.clone());
+
+            let src = if m.canonicalize {
+                match std::fs::canonicalize(&src_expanded) {
+                    Ok(path) => path.to_string_lossy().into_owned(),
+                    Err(_) if m.optional => continue,
+                    Err(e) => {
+                        bail!(
+                            "Unable to canonicalize sandbox mount point path '{}': {}",
+                            m.path,
+                            e
+                        )
+                    }
+                }
+            } else {
+                src_expanded
+            };
+
+            let args: Vec<String> = match m.mode.clone().unwrap_or_default() {
+                BindMountMode::Overlay => {
+                    let src_dir_hash = &compute_string_hash(&src)[..16];
+                    let overlay_rw_dir = overlays_dir.join(src_dir_hash);
+                    let overlay_work_dir = overlays_dir.join(format!("{src_dir_hash}-work"));
+
+                    Self::ensure_dir(&overlay_rw_dir)
+                        .wrap_err("Failed to create sandbox overlay directory")?;
+                    Self::ensure_dir(&overlay_work_dir)
+                        .wrap_err("Failed to create sandbox overlay work directory")?;
+                    vec![
+                        "--overlay-src".to_owned(),
+                        src,
+                        "--overlay".to_owned(),
+                        overlay_rw_dir.to_string_lossy().into_owned(),
+                        overlay_work_dir.to_string_lossy().into_owned(),
+                        mount_point,
+                    ]
+                }
+                BindMountMode::OverlayTmpfs => {
+                    vec![
+                        "--overlay-src".to_owned(),
+                        src,
+                        "--tmp-overlay".to_owned(),
+                        mount_point,
+                    ]
+                }
+                BindMountMode::OverlayRo => {
+                    vec![
+                        "--overlay-src".to_owned(),
+                        src,
+                        "--ro-overlay".to_owned(),
+                        mount_point,
+                    ]
+                }
+                BindMountMode::Tmpfs => {
+                    vec!["--tmpfs".to_owned(), mount_point]
+                }
+                mode @ (BindMountMode::ReadOnly
+                | BindMountMode::ReadWrite
+                | BindMountMode::Device) => {
+                    let cli_mode = match mode {
+                        BindMountMode::ReadOnly => "--ro-bind",
+                        BindMountMode::ReadWrite => "--bind",
+                        BindMountMode::Device => "--dev-bind",
+                        _ => unreachable!(),
+                    };
+
+                    let cli_mode = if m.optional {
+                        format!("{cli_mode}-try")
+                    } else {
+                        cli_mode.to_owned()
+                    };
+
+                    vec![cli_mode, src, mount_point]
+                }
+                BindMountMode::StateDir => {
+                    let src_dir_hash = &compute_string_hash(&src)[..16];
+                    let src_state_dir = state_dir.join(src_dir_hash);
+
+                    Self::ensure_dir(&src_state_dir)
+                        .wrap_err("Failed to create sandbox state directory")?;
+                    vec![
+                        "--bind".to_owned(),
+                        src_state_dir.to_string_lossy().into_owned(),
+                        mount_point,
+                    ]
+                }
+            };
+
+            if m.late {
+                late_bindings.extend(args);
+            } else {
+                bwrap_cmd.args(args);
+            }
+        }
+
+        // Bind the original program (e.g., bash) into the sandbox
+        bwrap_cmd
+            .arg("--ro-bind")
+            .arg(&original_program)
+            .arg(&original_program);
+
+        // Standard sandbox mounts
+        bwrap_cmd.args(&["--tmpfs", "/tmp"]);
+        bwrap_cmd.args(&["--proc", "/proc"]);
+        bwrap_cmd
+            .arg("--bind")
+            .arg(&self.devenv_root)
+            .arg(&self.devenv_root);
+        bwrap_cmd.arg("--tmpfs").arg(&sandbox_root);
+        bwrap_cmd.arg("--tmpfs").arg(&self.devenv_runtime);
+        bwrap_cmd.args(&late_bindings);
+
+        // Bind caller-provided paths last so they stay visible even when the
+        // sandbox has a private /tmp or a caller-supplied mount over it.
+        for (src, dest) in extra_binds {
+            bwrap_cmd.arg("--bind").arg(src).arg(dest);
+        }
+
+        // Set working directory
+        if let Some(cwd) = original_cwd {
+            bwrap_cmd.arg("--chdir").arg(&cwd);
+        } else {
+            bwrap_cmd.arg("--chdir").arg(&self.devenv_root);
+        }
+
+        // Separator and the original command
+        bwrap_cmd.arg("--");
+        bwrap_cmd.arg(&original_program);
+        for arg in &original_args {
+            bwrap_cmd.arg(arg);
+        }
+
+        Ok(bwrap_cmd)
+    }
+
     /// Check whether a string is a valid POSIX environment variable name
     /// (`[a-zA-Z_][a-zA-Z0-9_]*`). Used to filter bash internal entries like
     /// `BASH_FUNC_my_func%%` that would produce invalid `export` statements.
@@ -1943,8 +2219,16 @@ impl Devenv {
         // run_enter_shell_tasks(). Running them inside this subprocess would
         // be redundant and, worse, a @completed task failure there would cause the
         // subprocess to exit non-zero, aborting the environment capture.
+        // The sandbox mounts a private tmpfs over /tmp, which would hide the
+        // capture script (and its env output) written there. Bind the capture
+        // directory into the sandbox so the sandboxed shell can reach it.
+        let capture_dir = temp_dir.path().to_path_buf();
         let mut cmd = self
-            .prepare_shell(&Some(script_path.to_string_lossy().into()), &[])
+            .prepare_shell_with_sandbox_binds(
+                &Some(script_path.to_string_lossy().into()),
+                &[],
+                &[(capture_dir.clone(), capture_dir)],
+            )
             .await?;
         cmd.env("DEVENV_SKIP_TASKS", "1");
         let output = async {

@@ -467,6 +467,7 @@ fn resolve(mut cli: Cli, shutdown: Arc<Shutdown>) -> Result<(UiOptions, BackendO
         input_overrides,
         from_external: from_source.is_some(),
         require_version_match,
+        sandbox: config.sandbox,
         devenv_root: None,
         devenv_dotfile: test_dirs.dotfile.clone(),
         devenv_state: test_dirs.state.clone(),

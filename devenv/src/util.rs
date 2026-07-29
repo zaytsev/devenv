@@ -75,3 +75,62 @@ pub async fn write_file_with_lock(path: PathBuf, content: String) -> Result<bool
     .await
     .map_err(|e| miette!("Failed to spawn file write task: {}", e))?
 }
+
+/// Expand environment variables in a path string.
+///
+/// Supports both `$VAR` and `${VAR}` syntax. Unknown variables are replaced
+/// with an empty string.
+pub fn expand_path(path: &str) -> String {
+    let mut result = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch == '$' {
+            chars.next(); // consume '$'
+            let is_braced = chars.peek() == Some(&&'{');
+            if is_braced {
+                chars.next(); // consume '{'
+            }
+
+            let mut var_name = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    var_name.push(c);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+
+            let brace_closed = if is_braced {
+                let closed = chars.peek() == Some(&&'}');
+                if closed {
+                    chars.next(); // consume '}'
+                }
+                closed
+            } else {
+                true // unbraced $VAR is always "closed" after the name
+            };
+
+            if var_name.is_empty() || !brace_closed {
+                // Either `$` followed by non-name char, `${` without `}`,
+                // or `${}` with empty name. Emit literal text.
+                result.push('$');
+                if is_braced {
+                    result.push('{');
+                }
+                result.push_str(&var_name);
+                if is_braced && brace_closed {
+                    result.push('}');
+                }
+            } else {
+                result.push_str(&std::env::var(&var_name).unwrap_or_default());
+            }
+        } else {
+            result.push(ch);
+            chars.next();
+        }
+    }
+
+    result
+}

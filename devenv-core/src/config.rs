@@ -295,6 +295,120 @@ impl Clean {
     }
 }
 
+/// Sandbox configuration using bubblewrap.
+///
+/// Added in 2.3.
+#[derive(schematic::Config, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct SandboxConfig {
+    /// Enable running the shell inside a bubblewrap sandbox.
+    ///
+    /// Default: `false`.
+    #[serde(skip_serializing_if = "is_false", default = "false_default")]
+    #[setting(default = false)]
+    pub enable: bool,
+
+    /// Network configuration for the sandbox.
+    #[setting(nested)]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub network: Option<SandboxNetwork>,
+
+    /// Mount resources into the sandbox.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[setting(nested, merge = schematic::merge::append_vec)]
+    pub mounts: Vec<SandboxBindMount>,
+}
+
+/// Sandbox network configuration.
+#[derive(schematic::Config, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SandboxNetwork {
+    /// Share the host network namespace with the sandbox.
+    ///
+    /// Default: `true`.
+    #[serde(skip_serializing_if = "is_true", default = "true_default")]
+    #[setting(default = true)]
+    pub enable: bool,
+
+    /// Bind-mount the host's /etc/resolv.conf into the sandbox.
+    ///
+    /// Default: `true`.
+    #[serde(skip_serializing_if = "is_true", default = "true_default")]
+    #[setting(default = true, alias = "hostResolv")]
+    pub host_resolv: bool,
+
+    /// Bind-mount the host's /etc/ssl into the sandbox.
+    ///
+    /// Default: `true`.
+    #[serde(skip_serializing_if = "is_true", default = "true_default")]
+    #[setting(default = true, alias = "hostCerts")]
+    pub host_certs: bool,
+}
+
+/// A bind mount entry for the sandbox.
+#[derive(schematic::Config, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct SandboxBindMount {
+    /// Source path on the host. Environment variables like `$HOME` and `${HOME}` are expanded.
+    pub path: String,
+
+    /// Destination path in the sandbox (defaults to the same as source).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub dest: Option<String>,
+
+    /// Mount mode.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mode: Option<BindMountMode>,
+
+    /// If true, skip the mount when the source path does not exist.
+    ///
+    /// Default: `false`.
+    #[serde(skip_serializing_if = "is_false", default = "false_default")]
+    #[setting(default = false)]
+    pub optional: bool,
+
+    /// If true, bind the mount after the workspace is already mounted.
+    ///
+    /// Default: `false`.
+    #[serde(skip_serializing_if = "is_false", default = "false_default")]
+    #[setting(default = false)]
+    pub late: bool,
+
+    /// If true, canonicalize the source path before mounting.
+    ///
+    /// Default: `false`.
+    #[serde(skip_serializing_if = "is_false", default = "false_default")]
+    #[setting(default = false)]
+    pub canonicalize: bool,
+}
+
+/// Mount mode for sandbox bind mounts.
+#[derive(
+    schematic::ConfigEnum, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindMountMode {
+    /// Read-only bind mount.
+    #[default]
+    #[serde(alias = "ro")]
+    ReadOnly,
+    /// Read-write bind mount.
+    #[serde(alias = "rw")]
+    ReadWrite,
+    /// Device bind mount.
+    #[serde(alias = "dev")]
+    Device,
+    /// Memory-backed tmpfs.
+    Tmpfs,
+    /// Overlay mount (read-write overlay on top of read-only source).
+    Overlay,
+    /// Overlay mount with tmpfs upper layer.
+    OverlayTmpfs,
+    /// Read-only overlay mount.
+    OverlayRo,
+    /// Persistent private state directory tied to the source path.
+    StateDir,
+}
+
 #[derive(schematic::Config, Clone, Serialize, Debug, JsonSchema)]
 #[config(allow_unknown_fields)]
 #[serde(rename_all = "snake_case")]
@@ -425,6 +539,12 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     #[setting(merge = schematic::merge::replace)]
     pub shell: Option<String>,
+    /// Sandbox configuration for running the shell in a bubblewrap-based sandbox.
+    ///
+    /// Added in 2.3.
+    #[setting(nested)]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sandbox: Option<SandboxConfig>,
     /// Git repository root path (not serialized, computed during load)
     #[serde(skip)]
     pub git_root: Option<PathBuf>,
@@ -714,6 +834,46 @@ impl Config {
                 .wrap_err_with(|| {
                     format!("Failed to load configuration file: {}", yaml_file.display())
                 })?;
+        }
+
+        // Load shared ~/.config/devenv/devenv.yaml (if it exists) before local overrides.
+        // This allows machine-wide defaults for inputs and other settings.
+        if let Ok(home) = std::env::var("HOME") {
+            let shared_config_dir = PathBuf::from(&home).join(".config").join("devenv");
+            let shared_yaml = shared_config_dir.join(YAML_CONFIG);
+            if let Ok(canonical_shared) = shared_yaml.canonicalize() {
+                if canonical_shared.exists() && !visited.contains(&canonical_shared) {
+                    // Load from the original path so schematic detects the .yaml
+                    // extension (canonicalized symlinks in /nix/store lose it).
+                    let mut shared_loader = ConfigLoader::<Config>::new();
+                    shared_loader
+                        .file_optional(&shared_yaml)
+                        .into_diagnostic()
+                        .wrap_err_with(|| {
+                            format!(
+                                "Failed to load shared configuration file: {}",
+                                shared_yaml.display()
+                            )
+                        })?;
+                    if let Ok(shared_result) = shared_loader.load().into_diagnostic() {
+                        for input_name in shared_result.config.inputs.keys() {
+                            input_source_dirs
+                                .entry(input_name.clone())
+                                .or_insert_with(|| shared_config_dir.clone());
+                        }
+                    }
+
+                    loader
+                        .file_optional(&shared_yaml)
+                        .into_diagnostic()
+                        .wrap_err_with(|| {
+                            format!(
+                                "Failed to load shared configuration file: {}",
+                                shared_yaml.display()
+                            )
+                        })?;
+                }
+            }
         }
 
         // Load devenv.local.yaml last (if it exists) to allow local overrides
